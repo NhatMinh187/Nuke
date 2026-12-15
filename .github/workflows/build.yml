@@ -1,0 +1,1217 @@
+name: Build IPA
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - name: Ghi source code
+        run: |
+          mkdir -p NukeSim Config
+          cat > project.yml <<'NUKEEOF'
+          name: NukeSim
+          options:
+            bundleIdPrefix: com.nukesim
+            deploymentTarget:
+              iOS: "15.0"
+          targets:
+            NukeSim:
+              type: application
+              platform: iOS
+              sources:
+                - path: NukeSim
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.nukesim.app
+                  PRODUCT_NAME: NukeSim
+                  SWIFT_VERSION: "5.0"
+                  MARKETING_VERSION: "1.0"
+                  CURRENT_PROJECT_VERSION: "1"
+                  TARGETED_DEVICE_FAMILY: "1"
+              info:
+                path: Config/Info.plist
+                properties:
+                  CFBundleDisplayName: Mô phỏng nổ
+                  UILaunchScreen: {}
+                  NSLocationWhenInUseUsageDescription: Ứng dụng cần vị trí của bạn để lấy khu vực quanh nhà trên bản đồ.
+                  UISupportedInterfaceOrientations:
+                    - UIInterfaceOrientationPortrait
+          NUKEEOF
+          cat > NukeSim/AppState.swift <<'NUKEEOF'
+          import SwiftUI
+          import CoreLocation
+
+          struct MapCommand: Equatable {
+              enum Kind: Equatable {
+                  case fitHome
+                  case fitExplosion(UUID)
+              }
+              let id = UUID()
+              let kind: Kind
+          }
+
+          final class AppState: ObservableObject {
+              @Published var home: CLLocationCoordinate2D?
+              @Published var explosions: [Detonation] = []
+              @Published var history: [Detonation] = [] {
+                  didSet { saveHistory() }
+              }
+              @Published var selectedBomb: Bomb = Bomb.all[0]
+              @Published var burst: BurstType = .air
+              @Published var useSatellite = false
+              @Published var replayToken = 0
+              @Published var command: MapCommand?
+              @Published var mode: TapMode = .bomb
+              @Published var pins: [PinMark] = [] {
+                  didSet { savePins() }
+              }
+
+              /// Tâm bản đồ hiện tại (không cần cập nhật giao diện)
+              var mapCenter: CLLocationCoordinate2D?
+
+              private let homeKey = "home.v1"
+              private let historyKey = "history.v1"
+              private let pinsKey = "pins.v1"
+
+              init() {
+                  if let arr = UserDefaults.standard.array(forKey: homeKey) as? [Double], arr.count == 2 {
+                      home = CLLocationCoordinate2D(latitude: arr[0], longitude: arr[1])
+                  }
+                  if let data = UserDefaults.standard.data(forKey: historyKey),
+                     let list = try? JSONDecoder().decode([Detonation].self, from: data) {
+                      history = list
+                  }
+                  if let data = UserDefaults.standard.data(forKey: pinsKey),
+                     let list = try? JSONDecoder().decode([PinMark].self, from: data) {
+                      pins = list
+                  }
+              }
+
+              private func savePins() {
+                  if let data = try? JSONEncoder().encode(pins) {
+                      UserDefaults.standard.set(data, forKey: pinsKey)
+                  }
+              }
+
+              func askPin(at c: CLLocationCoordinate2D) {
+                  Prompt.askPinName { [weak self] name in
+                      let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                      let pin = PinMark(name: n.isEmpty ? "Ghim" : n,
+                                        latitude: c.latitude,
+                                        longitude: c.longitude)
+                      self?.pins.append(pin)
+                      UINotificationFeedbackGenerator().notificationOccurred(.success)
+                  }
+              }
+
+              func confirmRemovePin(_ id: UUID) {
+                  guard let p = pins.first(where: { $0.id == id }) else { return }
+                  Prompt.confirmDelete(name: p.name) { [weak self] in
+                      self?.pins.removeAll { $0.id == id }
+                  }
+              }
+
+              private func saveHistory() {
+                  if let data = try? JSONEncoder().encode(history) {
+                      UserDefaults.standard.set(data, forKey: historyKey)
+                  }
+              }
+
+              func setHome(_ c: CLLocationCoordinate2D) {
+                  home = c
+                  UserDefaults.standard.set([c.latitude, c.longitude], forKey: homeKey)
+                  command = MapCommand(kind: .fitHome)
+              }
+
+              func fitHome() {
+                  command = MapCommand(kind: .fitHome)
+              }
+
+              func drop(at c: CLLocationCoordinate2D) {
+                  let d = Detonation(bombId: selectedBomb.id,
+                                     burst: burst,
+                                     latitude: c.latitude,
+                                     longitude: c.longitude,
+                                     date: Date())
+                  explosions.append(d)
+                  history.insert(d, at: 0)
+                  if history.count > 100 {
+                      history = Array(history.prefix(100))
+                  }
+                  UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
+              }
+
+              func show(_ d: Detonation) {
+                  if !explosions.contains(where: { $0.id == d.id }) {
+                      explosions.append(d)
+                  }
+                  command = MapCommand(kind: .fitExplosion(d.id))
+              }
+
+              func fitLastExplosion() {
+                  if let last = explosions.last {
+                      command = MapCommand(kind: .fitExplosion(last.id))
+                  }
+              }
+
+              func clearMap() {
+                  explosions = []
+              }
+
+              func replay() {
+                  replayToken += 1
+              }
+
+              func distanceFromHome(_ d: Detonation) -> Double? {
+                  guard let h = home else { return nil }
+                  let a = CLLocation(latitude: h.latitude, longitude: h.longitude)
+                  let b = CLLocation(latitude: d.latitude, longitude: d.longitude)
+                  return a.distance(from: b)
+              }
+          }
+          NUKEEOF
+          cat > NukeSim/ContentView.swift <<'NUKEEOF'
+          import SwiftUI
+          import CoreLocation
+
+          struct ContentView: View {
+              @StateObject private var state = AppState()
+              @StateObject private var loc = LocationService()
+              @State private var showHistory = false
+              @State private var showInfo = true
+              @State private var pendingGPS = false
+
+              var body: some View {
+                  ZStack {
+                      BlastMapView(state: state)
+                          .ignoresSafeArea()
+
+                      VStack(spacing: 8) {
+                          topBar
+                          if state.home == nil {
+                              Text("Chưa có vị trí nhà. Mở menu ngôi nhà để dùng GPS hoặc đặt nhà tại tâm bản đồ.")
+                                  .font(.footnote)
+                                  .foregroundColor(.white)
+                                  .padding(10)
+                                  .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                          }
+                          Spacer()
+                          bottomPanel
+                      }
+                      .padding(.horizontal, 10)
+                      .padding(.bottom, 6)
+                  }
+                  .sheet(isPresented: $showHistory) {
+                      HistoryView(state: state, isPresented: $showHistory)
+                  }
+                  .onAppear { loc.request() }
+                  .onChange(of: loc.lastLocation) { newValue in
+                      guard let l = newValue else { return }
+                      if state.home == nil || pendingGPS {
+                          state.setHome(l.coordinate)
+                          pendingGPS = false
+                      }
+                  }
+                  .alert("Chưa có quyền vị trí", isPresented: $loc.denied) {
+                      Button("Đã hiểu", role: .cancel) {}
+                  } message: {
+                      Text("Bạn vẫn dùng được app: chạm giữ để kéo bản đồ tới nhà rồi chọn \"Đặt nhà tại tâm bản đồ\". Muốn dùng GPS thì bật quyền vị trí trong Cài đặt.")
+                  }
+              }
+
+              // MARK: Thanh trên
+
+              private var topBar: some View {
+                  HStack(spacing: 10) {
+                      Menu {
+                          Button { useGPS() } label: {
+                              Label("Dùng GPS làm nhà", systemImage: "location.fill")
+                          }
+                          Button {
+                              if let c = state.mapCenter { state.setHome(c) }
+                          } label: {
+                              Label("Đặt nhà tại tâm bản đồ", systemImage: "scope")
+                          }
+                          Button { state.fitHome() } label: {
+                              Label("Xem vừa vòng 30 km", systemImage: "circle.dashed")
+                          }
+                          Button { state.useSatellite.toggle() } label: {
+                              Label(state.useSatellite ? "Bản đồ thường" : "Bản đồ vệ tinh",
+                                    systemImage: "map")
+                          }
+                      } label: {
+                          circleIcon("house.fill")
+                      }
+
+                      Spacer()
+
+                      Button { state.fitLastExplosion() } label: { circleIcon("plus.magnifyingglass") }
+                      Button { state.replay() } label: { circleIcon("arrow.clockwise") }
+                      Button { showHistory = true } label: { circleIcon("clock.arrow.circlepath") }
+                      Button { state.clearMap() } label: { circleIcon("trash") }
+                  }
+              }
+
+              private func circleIcon(_ name: String) -> some View {
+                  Image(systemName: name)
+                      .font(.system(size: 17, weight: .semibold))
+                      .foregroundColor(.white)
+                      .frame(width: 42, height: 42)
+                      .background(.ultraThinMaterial, in: Circle())
+              }
+
+              // MARK: Panel dưới
+
+              private var bottomPanel: some View {
+                  VStack(spacing: 10) {
+                      Picker("Chế độ chạm", selection: $state.mode) {
+                          ForEach(TapMode.allCases) { m in
+                              Text(m.title).tag(m)
+                          }
+                      }
+                      .pickerStyle(.segmented)
+
+                      if state.mode == .pin {
+                          Text("Chạm vào bản đồ để cắm ghim, nhập tên địa điểm rồi bấm Cắm ghim. Chạm vào ghim rồi bấm thùng rác để xóa.")
+                              .font(.caption)
+                              .foregroundColor(.white.opacity(0.85))
+                              .multilineTextAlignment(.center)
+                      } else {
+                          bombControls
+                      }
+                  }
+                  .padding(12)
+                  .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
+              }
+
+              private var bombControls: some View {
+                  VStack(spacing: 10) {
+                      if let d = state.explosions.last {
+                          infoCard(d)
+                      }
+
+                      ScrollView(.horizontal, showsIndicators: false) {
+                          HStack(spacing: 8) {
+                              ForEach(Bomb.all) { bomb in
+                                  Button { state.selectedBomb = bomb } label: {
+                                      VStack(alignment: .leading, spacing: 2) {
+                                          Text(bomb.name).font(.subheadline.bold())
+                                          Text(bomb.yieldText).font(.caption)
+                                      }
+                                      .foregroundColor(.white)
+                                      .padding(.horizontal, 12)
+                                      .padding(.vertical, 8)
+                                      .background(state.selectedBomb == bomb
+                                                  ? Color.red.opacity(0.85)
+                                                  : Color.white.opacity(0.15))
+                                      .clipShape(RoundedRectangle(cornerRadius: 12))
+                                  }
+                              }
+                          }
+                      }
+
+                      Picker("Kiểu nổ", selection: $state.burst) {
+                          ForEach(BurstType.allCases) { b in
+                              Text(b.title).tag(b)
+                          }
+                      }
+                      .pickerStyle(.segmented)
+
+                      Text("Chạm vào bản đồ để thả \(state.selectedBomb.name) (\(state.selectedBomb.note))")
+                          .font(.caption)
+                          .foregroundColor(.white.opacity(0.85))
+                          .multilineTextAlignment(.center)
+                  }
+              }
+
+              // MARK: Thẻ thông tin vụ nổ gần nhất
+
+              private func infoCard(_ d: Detonation) -> some View {
+                  let rings = d.rings.sorted { $0.radiusMeters < $1.radiusMeters }
+                  return VStack(alignment: .leading, spacing: 6) {
+                      HStack {
+                          Text("\(d.bomb.name) · \(d.bomb.yieldText) · \(d.burst.title)")
+                              .font(.subheadline.bold())
+                              .foregroundColor(.white)
+                          Spacer()
+                          Button {
+                              withAnimation { showInfo.toggle() }
+                          } label: {
+                              Image(systemName: showInfo ? "chevron.down" : "chevron.up")
+                                  .foregroundColor(.white)
+                          }
+                      }
+
+                      if showInfo {
+                          if let s = homeStatus(d, rings: rings) {
+                              Text(s)
+                                  .font(.footnote.bold())
+                                  .foregroundColor(.yellow)
+                          }
+
+                          ScrollView {
+                              VStack(alignment: .leading, spacing: 6) {
+                                  ForEach(rings) { ring in
+                                      HStack(alignment: .top, spacing: 8) {
+                                          Circle()
+                                              .fill(Color(uiColor: ring.color))
+                                              .frame(width: 10, height: 10)
+                                              .padding(.top, 4)
+                                          VStack(alignment: .leading, spacing: 1) {
+                                              Text("\(ring.name): bán kính \(formatDistance(ring.radiusMeters))")
+                                                  .font(.footnote.bold())
+                                              Text(ring.detail)
+                                                  .font(.caption2)
+                                                  .foregroundColor(.white.opacity(0.75))
+                                          }
+                                          .foregroundColor(.white)
+                                      }
+                                  }
+                                  Text("Số liệu là ước tính theo công thức tỉ lệ công khai, sai số đáng kể. Thực tế còn phụ thuộc độ cao nổ, địa hình, thời tiết.")
+                                      .font(.caption2)
+                                      .foregroundColor(.white.opacity(0.6))
+                                      .padding(.top, 4)
+                              }
+                          }
+                          .frame(maxHeight: 150)
+                      }
+                  }
+                  .padding(10)
+                  .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 14))
+              }
+
+              private func homeStatus(_ d: Detonation, rings: [EffectRing]) -> String? {
+                  guard let dist = state.distanceFromHome(d) else { return nil }
+                  let inside = rings.filter { dist <= $0.radiusMeters }.map { $0.name }
+                  if inside.isEmpty {
+                      return "Nhà bạn cách điểm nổ \(formatDistance(dist)), nằm ngoài mọi vòng ảnh hưởng."
+                  }
+                  return "Nhà bạn cách điểm nổ \(formatDistance(dist)), nằm trong: " + inside.joined(separator: ", ") + "."
+              }
+
+              // MARK: Hành động
+
+              private func useGPS() {
+                  if let l = loc.lastLocation {
+                      state.setHome(l.coordinate)
+                  } else {
+                      pendingGPS = true
+                  }
+                  loc.request()
+              }
+          }
+          NUKEEOF
+          cat > NukeSim/HistoryView.swift <<'NUKEEOF'
+          import SwiftUI
+
+          struct HistoryView: View {
+              @ObservedObject var state: AppState
+              @Binding var isPresented: Bool
+
+              var body: some View {
+                  NavigationView {
+                      List {
+                          if state.history.isEmpty {
+                              Text("Chưa có lần mô phỏng nào.")
+                                  .foregroundColor(.secondary)
+                          }
+                          ForEach(state.history) { d in
+                              Button {
+                                  state.show(d)
+                                  isPresented = false
+                              } label: {
+                                  VStack(alignment: .leading, spacing: 3) {
+                                      Text("\(d.bomb.name) · \(d.bomb.yieldText) · \(d.burst.title)")
+                                          .font(.headline)
+                                      Text(detail(d))
+                                          .font(.caption)
+                                          .foregroundColor(.secondary)
+                                  }
+                              }
+                          }
+                          .onDelete { offsets in
+                              state.history.remove(atOffsets: offsets)
+                          }
+                      }
+                      .navigationTitle("Lịch sử mô phỏng")
+                      .navigationBarTitleDisplayMode(.inline)
+                      .toolbar {
+                          ToolbarItem(placement: .navigationBarLeading) {
+                              Button("Xóa hết") { state.history = [] }
+                                  .disabled(state.history.isEmpty)
+                          }
+                          ToolbarItem(placement: .navigationBarTrailing) {
+                              Button("Đóng") { isPresented = false }
+                          }
+                      }
+                  }
+              }
+
+              private func detail(_ d: Detonation) -> String {
+                  let time = d.date.formatted(date: .abbreviated, time: .shortened)
+                  if let dist = state.distanceFromHome(d) {
+                      return "\(time) · cách nhà \(formatDistance(dist))"
+                  }
+                  return time
+              }
+          }
+          NUKEEOF
+          cat > NukeSim/LocationService.swift <<'NUKEEOF'
+          import Foundation
+          import CoreLocation
+
+          final class LocationService: NSObject, ObservableObject, CLLocationManagerDelegate {
+              private let manager = CLLocationManager()
+
+              @Published var lastLocation: CLLocation?
+              @Published var denied = false
+
+              override init() {
+                  super.init()
+                  manager.delegate = self
+                  manager.desiredAccuracy = kCLLocationAccuracyBest
+              }
+
+              func request() {
+                  switch manager.authorizationStatus {
+                  case .notDetermined:
+                      manager.requestWhenInUseAuthorization()
+                  case .authorizedWhenInUse, .authorizedAlways:
+                      manager.requestLocation()
+                  default:
+                      denied = true
+                  }
+              }
+
+              func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+                  switch manager.authorizationStatus {
+                  case .authorizedWhenInUse, .authorizedAlways:
+                      denied = false
+                      manager.requestLocation()
+                  case .denied, .restricted:
+                      denied = true
+                  default:
+                      break
+                  }
+              }
+
+              func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+                  if let l = locations.last {
+                      lastLocation = l
+                  }
+              }
+
+              func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+                  print("Location error: \(error.localizedDescription)")
+              }
+          }
+          NUKEEOF
+          cat > NukeSim/MapView.swift <<'NUKEEOF'
+          import SwiftUI
+          import MapKit
+
+          final class HomeAnnotation: MKPointAnnotation {}
+          final class BlastAnnotation: MKPointAnnotation {}
+          final class RingLabel: MKPointAnnotation {}
+          final class PinAnnotation: MKPointAnnotation {
+              var pinID = UUID()
+          }
+
+          // MARK: - Overlay vẽ các vòng nổ
+
+          final class BlastOverlay: NSObject, MKOverlay {
+              static let duration: CFTimeInterval = 2.2
+
+              let detonation: Detonation
+              let rings: [EffectRing]
+              let coordinate: CLLocationCoordinate2D
+              let boundingMapRect: MKMapRect
+              var progress: Double = 0
+              var startTime: CFTimeInterval = 0
+
+              init(_ d: Detonation) {
+                  detonation = d
+                  coordinate = d.coordinate
+                  let sorted = d.rings.sorted { $0.radiusMeters > $1.radiusMeters }
+                  rings = sorted
+                  let maxR = sorted.first?.radiusMeters ?? 100
+                  let c = MKMapPoint(d.coordinate)
+                  let span = MKMapPointsPerMeterAtLatitude(d.latitude) * maxR * 1.05
+                  boundingMapRect = MKMapRect(x: c.x - span, y: c.y - span, width: span * 2, height: span * 2)
+                  super.init()
+              }
+          }
+
+          final class BlastRenderer: MKOverlayRenderer {
+              override func draw(_ mapRect: MKMapRect, zoomScale: MKZoomScale, in context: CGContext) {
+                  guard let o = overlay as? BlastOverlay, o.progress > 0 else { return }
+                  let center = point(for: MKMapPoint(o.coordinate))
+                  let ppm = MKMapPointsPerMeterAtLatitude(o.coordinate.latitude)
+                  let p = CGFloat(o.progress)
+
+                  for ring in o.rings {
+                      let r = CGFloat(ring.radiusMeters * ppm) * p
+                      if r <= 0 { continue }
+                      let rect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
+                      context.setFillColor(ring.color.withAlphaComponent(ring.fillAlpha).cgColor)
+                      context.fillEllipse(in: rect)
+                      context.setStrokeColor(ring.color.withAlphaComponent(0.95).cgColor)
+                      context.setLineWidth(2.0 / zoomScale)
+                      context.strokeEllipse(in: rect)
+                  }
+              }
+          }
+
+          // MARK: - SwiftUI wrapper
+
+          struct BlastMapView: UIViewRepresentable {
+              @ObservedObject var state: AppState
+
+              func makeCoordinator() -> Coordinator {
+                  Coordinator(state: state)
+              }
+
+              func makeUIView(context: Context) -> MKMapView {
+                  let map = MKMapView()
+                  map.delegate = context.coordinator
+                  map.showsUserLocation = true
+                  map.showsCompass = true
+                  map.mapType = .standard
+                  context.coordinator.map = map
+
+                  let dbl = UITapGestureRecognizer(target: nil, action: nil)
+                  dbl.numberOfTapsRequired = 2
+                  dbl.delegate = context.coordinator
+                  map.addGestureRecognizer(dbl)
+
+                  let tap = UITapGestureRecognizer(target: context.coordinator,
+                                                   action: #selector(Coordinator.handleTap(_:)))
+                  tap.delegate = context.coordinator
+                  tap.require(toFail: dbl)
+                  map.addGestureRecognizer(tap)
+
+                  // Mặc định: Hà Nội, cho tới khi có vị trí nhà
+                  let start = state.home ?? CLLocationCoordinate2D(latitude: 21.0278, longitude: 105.8342)
+                  map.setRegion(MKCoordinateRegion(center: start,
+                                                   latitudinalMeters: 72_000,
+                                                   longitudinalMeters: 72_000),
+                                animated: false)
+                  return map
+              }
+
+              func updateUIView(_ map: MKMapView, context: Context) {
+                  context.coordinator.sync(map: map)
+              }
+
+              static func dismantleUIView(_ uiView: MKMapView, coordinator: Coordinator) {
+                  coordinator.stopLink()
+              }
+
+              // MARK: Coordinator
+
+              final class Coordinator: NSObject, MKMapViewDelegate, UIGestureRecognizerDelegate {
+                  let state: AppState
+                  weak var map: MKMapView?
+
+                  var homeAnnotation: HomeAnnotation?
+                  var homeCoord: CLLocationCoordinate2D?
+                  var ringOverlays: [MKCircle] = []
+                  var ringLabels: [RingLabel] = []
+
+                  var blastOverlays: [UUID: BlastOverlay] = [:]
+                  var blastAnnotations: [UUID: BlastAnnotation] = [:]
+                  var pinAnnotations: [UUID: PinAnnotation] = [:]
+
+                  var lastReplay = 0
+                  var lastCommandID: UUID?
+                  var displayLink: CADisplayLink?
+
+                  init(state: AppState) {
+                      self.state = state
+                  }
+
+                  // MARK: đồng bộ trạng thái -> bản đồ
+
+                  func sync(map: MKMapView) {
+                      map.mapType = state.useSatellite ? .hybrid : .standard
+                      syncHome(map)
+                      syncExplosions(map)
+                      syncPins(map)
+
+                      if state.replayToken != lastReplay {
+                          lastReplay = state.replayToken
+                          let now = CACurrentMediaTime()
+                          for o in blastOverlays.values {
+                              o.progress = 0
+                              o.startTime = now
+                          }
+                          startLink()
+                      }
+
+                      if let cmd = state.command, cmd.id != lastCommandID {
+                          lastCommandID = cmd.id
+                          switch cmd.kind {
+                          case .fitHome:
+                              if let h = state.home {
+                                  setRegion(map, center: h, meters: 72_000)
+                              }
+                          case .fitExplosion(let id):
+                              if let o = blastOverlays[id] {
+                                  let diameter = 2 * (o.rings.first?.radiusMeters ?? 1000) * 1.15
+                                  setRegion(map, center: o.coordinate, meters: max(diameter, 2000))
+                              }
+                          }
+                      }
+                  }
+
+                  private func syncHome(_ map: MKMapView) {
+                      guard let h = state.home else {
+                          clearHome(map)
+                          return
+                      }
+                      if let old = homeCoord, old.latitude == h.latitude, old.longitude == h.longitude {
+                          return
+                      }
+                      clearHome(map)
+
+                      let a = HomeAnnotation()
+                      a.coordinate = h
+                      a.title = "Nhà của tôi"
+                      map.addAnnotation(a)
+                      homeAnnotation = a
+
+                      let radii: [Double] = [10_000, 20_000, 30_000]
+                      ringOverlays = radii.map { MKCircle(center: h, radius: $0) }
+                      for c in ringOverlays {
+                          map.addOverlay(c, level: .aboveLabels)
+                      }
+                      ringLabels = radii.map { r in
+                          let l = RingLabel()
+                          l.coordinate = CLLocationCoordinate2D(latitude: h.latitude + r / 111_320.0,
+                                                                longitude: h.longitude)
+                          l.title = "\(Int(r / 1000)) km"
+                          return l
+                      }
+                      map.addAnnotations(ringLabels)
+                      homeCoord = h
+                  }
+
+                  private func clearHome(_ map: MKMapView) {
+                      if let a = homeAnnotation { map.removeAnnotation(a) }
+                      homeAnnotation = nil
+                      map.removeOverlays(ringOverlays)
+                      ringOverlays = []
+                      map.removeAnnotations(ringLabels)
+                      ringLabels = []
+                      homeCoord = nil
+                  }
+
+                  private func syncExplosions(_ map: MKMapView) {
+                      let wanted = Set(state.explosions.map { $0.id })
+
+                      for id in Array(blastOverlays.keys) where !wanted.contains(id) {
+                          if let o = blastOverlays[id] { map.removeOverlay(o) }
+                          if let a = blastAnnotations[id] { map.removeAnnotation(a) }
+                          blastOverlays[id] = nil
+                          blastAnnotations[id] = nil
+                      }
+
+                      for d in state.explosions where blastOverlays[d.id] == nil {
+                          let o = BlastOverlay(d)
+                          o.startTime = CACurrentMediaTime()
+                          blastOverlays[d.id] = o
+                          map.addOverlay(o, level: .aboveLabels)
+
+                          let a = BlastAnnotation()
+                          a.coordinate = d.coordinate
+                          a.title = d.bomb.name
+                          a.subtitle = "\(d.bomb.yieldText) · \(d.burst.title)"
+                          map.addAnnotation(a)
+                          blastAnnotations[d.id] = a
+
+                          startLink()
+                          zoomOutIfNeeded(map, o)
+                      }
+                  }
+
+                  private func syncPins(_ map: MKMapView) {
+                      let wanted = Set(state.pins.map { $0.id })
+
+                      for id in Array(pinAnnotations.keys) where !wanted.contains(id) {
+                          if let a = pinAnnotations[id] { map.removeAnnotation(a) }
+                          pinAnnotations[id] = nil
+                      }
+
+                      for p in state.pins where pinAnnotations[p.id] == nil {
+                          let a = PinAnnotation()
+                          a.pinID = p.id
+                          a.coordinate = p.coordinate
+                          a.title = p.name
+                          a.subtitle = "Chạm thùng rác để xóa"
+                          map.addAnnotation(a)
+                          pinAnnotations[p.id] = a
+                      }
+                  }
+
+                  private func zoomOutIfNeeded(_ map: MKMapView, _ o: BlastOverlay) {
+                      let ppm = MKMapPointsPerMeterAtLatitude(o.coordinate.latitude)
+                      let rect = map.visibleMapRect
+                      let visible = min(rect.size.width, rect.size.height) / ppm
+                      let diameter = 2 * (o.rings.first?.radiusMeters ?? 0)
+                      if diameter > visible && visible > 0 {
+                          setRegion(map, center: o.coordinate, meters: diameter * 1.15)
+                      }
+                  }
+
+                  private func setRegion(_ map: MKMapView, center: CLLocationCoordinate2D, meters: Double) {
+                      let r = MKCoordinateRegion(center: center,
+                                                 latitudinalMeters: meters,
+                                                 longitudinalMeters: meters)
+                      map.setRegion(map.regionThatFits(r), animated: true)
+                  }
+
+                  // MARK: hiệu ứng động
+
+                  func startLink() {
+                      guard displayLink == nil else { return }
+                      let l = CADisplayLink(target: self, selector: #selector(tick))
+                      l.add(to: .main, forMode: .common)
+                      displayLink = l
+                  }
+
+                  func stopLink() {
+                      displayLink?.invalidate()
+                      displayLink = nil
+                  }
+
+                  @objc func tick() {
+                      guard let map = map else {
+                          stopLink()
+                          return
+                      }
+                      let now = CACurrentMediaTime()
+                      var animating = false
+                      for o in blastOverlays.values where o.progress < 1 {
+                          let t = min(1.0, (now - o.startTime) / BlastOverlay.duration)
+                          if t < 1 {
+                              o.progress = 1 - pow(1 - t, 3)
+                              animating = true
+                          } else {
+                              o.progress = 1
+                          }
+                          (map.renderer(for: o) as? BlastRenderer)?.setNeedsDisplay()
+                      }
+                      if !animating {
+                          stopLink()
+                      }
+                  }
+
+                  // MARK: chạm để thả bom
+
+                  @objc func handleTap(_ g: UITapGestureRecognizer) {
+                      guard g.state == .ended, let map = g.view as? MKMapView else { return }
+                      let pt = g.location(in: map)
+                      var v: UIView? = map.hitTest(pt, with: nil)
+                      while let cur = v {
+                          if cur is MKAnnotationView { return }
+                          v = cur.superview
+                      }
+                      let c = map.convert(pt, toCoordinateFrom: map)
+                      if state.mode == .pin {
+                          state.askPin(at: c)
+                      } else {
+                          state.drop(at: c)
+                      }
+                  }
+
+                  func gestureRecognizer(_ g: UIGestureRecognizer,
+                                         shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+                      true
+                  }
+
+                  // MARK: MKMapViewDelegate
+
+                  func mapViewDidChangeVisibleRegion(_ mapView: MKMapView) {
+                      state.mapCenter = mapView.centerCoordinate
+                  }
+
+                  func mapView(_ mapView: MKMapView, annotationView view: MKAnnotationView,
+                               calloutAccessoryControlTapped control: UIControl) {
+                      if let p = view.annotation as? PinAnnotation {
+                          state.confirmRemovePin(p.pinID)
+                      }
+                  }
+
+                  func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+                      if let b = overlay as? BlastOverlay {
+                          return BlastRenderer(overlay: b)
+                      }
+                      if let c = overlay as? MKCircle {
+                          let r = MKCircleRenderer(circle: c)
+                          r.fillColor = .clear
+                          r.strokeColor = UIColor.white.withAlphaComponent(c.radius >= 30_000 ? 0.95 : 0.6)
+                          r.lineWidth = c.radius >= 30_000 ? 2.5 : 1.2
+                          if c.radius < 30_000 { r.lineDashPattern = [6, 6] }
+                          return r
+                      }
+                      return MKOverlayRenderer(overlay: overlay)
+                  }
+
+                  func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
+                      if annotation is MKUserLocation { return nil }
+
+                      if annotation is HomeAnnotation {
+                          let v = MKMarkerAnnotationView(annotation: annotation, reuseIdentifier: nil)
+                          v.markerTintColor = .systemGreen
+                          v.glyphImage = UIImage(systemName: "house.fill")
+                          v.displayPriority = .required
+                          v.canShowCallout = true
+                          return v
+                      }
+
+                      if annotation is BlastAnnotation {
+                          let v = MKMarkerAnnotationView(annotation: annotation, reuseIdentifier: nil)
+                          v.markerTintColor = .systemRed
+                          v.glyphText = "☢"
+                          v.displayPriority = .required
+                          v.canShowCallout = true
+                          return v
+                      }
+
+                      if let p = annotation as? PinAnnotation {
+                          let v = MKAnnotationView(annotation: annotation, reuseIdentifier: nil)
+                          let img = PinRenderer.image(name: p.title ?? "")
+                          v.image = img
+                          v.centerOffset = CGPoint(x: 0, y: -img.size.height / 2)
+                          v.canShowCallout = true
+                          v.displayPriority = .required
+                          let b = UIButton(type: .system)
+                          b.setImage(UIImage(systemName: "trash"), for: .normal)
+                          b.tintColor = .systemRed
+                          b.frame = CGRect(x: 0, y: 0, width: 34, height: 34)
+                          v.rightCalloutAccessoryView = b
+                          return v
+                      }
+
+                      if let r = annotation as? RingLabel {
+                          let v = MKAnnotationView(annotation: annotation, reuseIdentifier: nil)
+                          let l = UILabel()
+                          l.text = r.title ?? ""
+                          l.font = UIFont.boldSystemFont(ofSize: 11)
+                          l.textColor = .white
+                          l.textAlignment = .center
+                          l.backgroundColor = UIColor.black.withAlphaComponent(0.6)
+                          l.layer.cornerRadius = 6
+                          l.clipsToBounds = true
+                          l.sizeToFit()
+                          l.frame = CGRect(x: 0, y: 0,
+                                           width: l.frame.size.width + 10,
+                                           height: l.frame.size.height + 4)
+                          v.frame = l.bounds
+                          v.addSubview(l)
+                          v.canShowCallout = false
+                          v.isEnabled = false
+                          return v
+                      }
+                      return nil
+                  }
+              }
+          }
+          NUKEEOF
+          cat > NukeSim/Models.swift <<'NUKEEOF'
+          import Foundation
+          import CoreLocation
+          import UIKit
+
+          enum BurstType: String, Codable, CaseIterable, Identifiable {
+              case air
+              case ground
+
+              var id: String { rawValue }
+              var title: String { self == .air ? "Nổ trên không" : "Nổ chạm đất" }
+          }
+
+          struct Bomb: Identifiable, Hashable {
+              let id: String
+              let name: String
+              let yieldKt: Double
+              let note: String
+
+              var yieldText: String {
+                  if yieldKt >= 1000 { return String(format: "%g Mt", yieldKt / 1000) }
+                  return String(format: "%g kt", yieldKt)
+              }
+
+              static let all: [Bomb] = [
+                  Bomb(id: "little_boy", name: "Little Boy", yieldKt: 15,
+                       note: "Hiroshima, 6/8/1945"),
+                  Bomb(id: "fat_man", name: "Fat Man", yieldKt: 21,
+                       note: "Nagasaki, 9/8/1945"),
+                  Bomb(id: "w88", name: "W88", yieldKt: 475,
+                       note: "Đầu đạn tên lửa Trident II hiện đại"),
+                  Bomb(id: "ivy_mike", name: "Ivy Mike", yieldKt: 10_400,
+                       note: "Vụ thử bom khinh khí đầu tiên, 1952"),
+                  Bomb(id: "castle_bravo", name: "Castle Bravo", yieldKt: 15_000,
+                       note: "Vụ thử của Mỹ năm 1954"),
+                  Bomb(id: "tsar_bomba", name: "Tsar Bomba", yieldKt: 50_000,
+                       note: "Sa Hoàng, Liên Xô 1961, quả mạnh nhất từng nổ")
+              ]
+          }
+
+          struct EffectRing: Identifiable {
+              let id: String
+              let name: String
+              let detail: String
+              let radiusMeters: Double
+              let color: UIColor
+              let fillAlpha: CGFloat
+          }
+
+          enum BlastModel {
+              /// Ước tính bán kính các vùng ảnh hưởng (theo công thức tỉ lệ công khai,
+              /// tham khảo Glasstone & Dolan). Sai số đáng kể so với thực tế.
+              static func rings(yieldKt y: Double, burst: BurstType) -> [EffectRing] {
+                  let c = cbrt(y)
+                  let air = burst == .air
+
+                  // Đơn vị km
+                  var fireball = 0.05 * pow(y, 0.4)
+                  var radiation = 0.72 * pow(y, 0.19)
+                  var p20 = 0.32 * c
+                  var p5 = 0.69 * c
+                  var p1 = 1.9 * c
+                  var thermal = 0.6 * pow(y, 0.45)
+
+                  if !air {
+                      fireball *= 1.3
+                      radiation *= 0.95
+                      p20 *= 0.72
+                      p5 *= 0.78
+                      p1 *= 0.82
+                      thermal *= 0.85
+                  }
+
+                  var list: [EffectRing] = [
+                      EffectRing(id: "thermal", name: "Bỏng độ 3",
+                                 detail: "Bức xạ nhiệt gây bỏng nặng cho da trần, dễ cháy vật liệu",
+                                 radiusMeters: thermal * 1000,
+                                 color: UIColor.systemPurple, fillAlpha: 0.18),
+                      EffectRing(id: "p1", name: "Sóng xung kích 1 psi",
+                                 detail: "Vỡ kính cửa sổ, thương tích nhẹ do mảnh vỡ",
+                                 radiusMeters: p1 * 1000,
+                                 color: UIColor.systemYellow, fillAlpha: 0.20),
+                      EffectRing(id: "p5", name: "Sóng xung kích 5 psi",
+                                 detail: "Nhà dân thường sập phần lớn, thương vong nặng",
+                                 radiusMeters: p5 * 1000,
+                                 color: UIColor.systemOrange, fillAlpha: 0.28),
+                      EffectRing(id: "p20", name: "Sóng xung kích 20 psi",
+                                 detail: "Công trình bê tông cốt thép bị phá hủy nặng",
+                                 radiusMeters: p20 * 1000,
+                                 color: UIColor.systemRed, fillAlpha: 0.35),
+                      EffectRing(id: "rad", name: "Bức xạ tức thời 500 rem",
+                                 detail: "Liều bức xạ rất cao, khoảng một nửa tử vong nếu không điều trị",
+                                 radiusMeters: radiation * 1000,
+                                 color: UIColor.systemGreen, fillAlpha: 0.30),
+                      EffectRing(id: "fireball", name: "Cầu lửa",
+                                 detail: "Mọi thứ bị thiêu hủy hoặc bốc hơi",
+                                 radiusMeters: fireball * 1000,
+                                 color: UIColor.white, fillAlpha: 0.80)
+                  ]
+
+                  if !air {
+                      let crater = 20.0 * pow(y, 0.3)
+                      list.append(
+                          EffectRing(id: "crater", name: "Hố bom",
+                                     detail: "Nổ chạm đất tạo hố lớn và bụi phóng xạ rơi xuống (chưa mô phỏng)",
+                                     radiusMeters: crater,
+                                     color: UIColor.brown, fillAlpha: 0.95)
+                      )
+                  }
+                  return list
+              }
+          }
+
+          struct Detonation: Identifiable, Codable, Equatable {
+              var id = UUID()
+              var bombId: String
+              var burst: BurstType
+              var latitude: Double
+              var longitude: Double
+              var date: Date
+
+              var coordinate: CLLocationCoordinate2D {
+                  CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+              }
+
+              var bomb: Bomb {
+                  Bomb.all.first(where: { $0.id == bombId }) ?? Bomb.all[0]
+              }
+
+              var rings: [EffectRing] {
+                  BlastModel.rings(yieldKt: bomb.yieldKt, burst: burst)
+              }
+          }
+
+          func formatDistance(_ meters: Double) -> String {
+              if meters < 1000 { return String(format: "%.0f m", meters) }
+              if meters < 100_000 { return String(format: "%.1f km", meters / 1000) }
+              return String(format: "%.0f km", meters / 1000)
+          }
+          NUKEEOF
+          cat > NukeSim/NukeSimApp.swift <<'NUKEEOF'
+          import SwiftUI
+
+          @main
+          struct NukeSimApp: App {
+              var body: some Scene {
+                  WindowGroup {
+                      ContentView()
+                          .preferredColorScheme(.dark)
+                  }
+              }
+          }
+          NUKEEOF
+          cat > NukeSim/PinSupport.swift <<'NUKEEOF'
+          import SwiftUI
+          import MapKit
+          import UIKit
+
+          struct PinMark: Identifiable, Codable, Equatable {
+              var id = UUID()
+              var name: String
+              var latitude: Double
+              var longitude: Double
+
+              var coordinate: CLLocationCoordinate2D {
+                  CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+              }
+          }
+
+          enum TapMode: String, CaseIterable, Identifiable {
+              case bomb
+              case pin
+
+              var id: String { rawValue }
+              var title: String { self == .bomb ? "Thả bom" : "Ghim vị trí" }
+          }
+
+          /// Vẽ hình ghim: đầu tròn chứa tên địa điểm, đuôi nhọn chỉ đúng vị trí.
+          enum PinRenderer {
+              static func image(name: String) -> UIImage {
+                  let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                  let shown = trimmed.isEmpty ? "•" : trimmed
+
+                  let para = NSMutableParagraphStyle()
+                  para.alignment = .center
+                  para.lineBreakMode = .byTruncatingTail
+                  let attrs: [NSAttributedString.Key: Any] = [
+                      .font: UIFont.boldSystemFont(ofSize: 12),
+                      .foregroundColor: UIColor.white,
+                      .paragraphStyle: para
+                  ]
+
+                  let ns = shown as NSString
+                  let bound = ns.boundingRect(with: CGSize(width: 64, height: 44),
+                                              options: [.usesLineFragmentOrigin],
+                                              attributes: attrs,
+                                              context: nil)
+                  let w = min(64, ceil(bound.width))
+                  let h = min(44, ceil(bound.height))
+                  let d = max(40, (w * w + h * h).squareRoot() + 8)
+                  let tail: CGFloat = 12
+                  let size = CGSize(width: d + 4, height: d + tail + 4)
+
+                  let renderer = UIGraphicsImageRenderer(size: size)
+                  return renderer.image { ctx in
+                      let c = ctx.cgContext
+                      let circle = CGRect(x: 2, y: 2, width: d, height: d)
+                      let cx = size.width / 2
+
+                      c.setFillColor(UIColor.systemBlue.cgColor)
+                      c.fillEllipse(in: circle)
+                      c.setStrokeColor(UIColor.white.cgColor)
+                      c.setLineWidth(2)
+                      c.strokeEllipse(in: circle)
+
+                      let path = UIBezierPath()
+                      path.move(to: CGPoint(x: cx - 8, y: circle.maxY - 6))
+                      path.addLine(to: CGPoint(x: cx, y: size.height - 2))
+                      path.addLine(to: CGPoint(x: cx + 8, y: circle.maxY - 6))
+                      path.close()
+                      UIColor.systemBlue.setFill()
+                      path.fill()
+
+                      let textRect = CGRect(x: circle.midX - w / 2,
+                                            y: circle.midY - h / 2,
+                                            width: w,
+                                            height: h)
+                      ns.draw(with: textRect,
+                              options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+                              attributes: attrs,
+                              context: nil)
+                  }
+              }
+          }
+
+          /// Hộp thoại nhập tên / xác nhận xóa.
+          enum Prompt {
+              static func topViewController() -> UIViewController? {
+                  let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+                  let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+                  var vc = scene?.windows.first(where: { $0.isKeyWindow })?.rootViewController
+                  while let presented = vc?.presentedViewController {
+                      vc = presented
+                  }
+                  return vc
+              }
+
+              static func askPinName(completion: @escaping (String) -> Void) {
+                  guard let top = topViewController() else { return }
+                  let alert = UIAlertController(title: "Đánh dấu vị trí",
+                                                message: "Nhập tên địa điểm (ví dụ: Nhà văn hóa)",
+                                                preferredStyle: .alert)
+                  alert.addTextField { tf in
+                      tf.placeholder = "Tên địa điểm"
+                      tf.autocapitalizationType = .words
+                      tf.returnKeyType = .done
+                  }
+                  alert.addAction(UIAlertAction(title: "Hủy", style: .cancel))
+                  alert.addAction(UIAlertAction(title: "Cắm ghim", style: .default) { _ in
+                      completion(alert.textFields?.first?.text ?? "")
+                  })
+                  top.present(alert, animated: true)
+              }
+
+              static func confirmDelete(name: String, completion: @escaping () -> Void) {
+                  guard let top = topViewController() else { return }
+                  let alert = UIAlertController(title: "Xóa ghim?",
+                                                message: "Bạn muốn xóa ghim \"\(name)\"?",
+                                                preferredStyle: .alert)
+                  alert.addAction(UIAlertAction(title: "Hủy", style: .cancel))
+                  alert.addAction(UIAlertAction(title: "Xóa", style: .destructive) { _ in
+                      completion()
+                  })
+                  top.present(alert, animated: true)
+              }
+          }
+          NUKEEOF
+      - name: Cai XcodeGen
+        run: brew install xcodegen
+      - name: Tao project
+        run: xcodegen generate
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild -project NukeSim.xcodeproj -scheme NukeSim -configuration Release \
+            -sdk iphoneos -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            clean build
+      - name: Dong goi IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/NukeSim.app Payload/
+          zip -qry NukeSim.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NukeSim-ipa
+          path: NukeSim.ipa
